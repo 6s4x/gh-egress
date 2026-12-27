@@ -1,0 +1,85 @@
+name: gh-egress
+
+on:
+  workflow_dispatch:
+    inputs:
+      slots:
+        description: "Runner slots to start (1-20)"
+        required: false
+        default: "20"
+  schedule:
+    # Re-arm every 6h; each relay exits by itself at 5h45m, leaving a gap before the next run.
+    - cron: "17 */6 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gh-egress-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.slots.outputs.matrix }}
+    steps:
+      - id: slots
+        env:
+          SLOTS: ${{ inputs.slots || vars.GH_SLOTS || '20' }}
+        run: |
+          case "$SLOTS" in ''|*[!0-9]*) SLOTS=20 ;; esac
+          if [ "$SLOTS" -lt 1 ]; then SLOTS=1; fi
+          if [ "$SLOTS" -gt 20 ]; then SLOTS=20; fi
+          json="["
+          for i in $(seq 1 "$SLOTS"); do
+            if [ "$i" -gt 1 ]; then json="$json,"; fi
+            json="$json$i"
+          done
+          json="$json]"
+          echo "matrix={\"slot\":$json}" >> "$GITHUB_OUTPUT"
+          echo "starting $SLOTS relay slot(s)" >> "$GITHUB_STEP_SUMMARY"
+
+  relay:
+    needs: prepare
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build relay
+        run: go build -o gh-egress .
+
+      - name: Preflight egress check
+        run: |
+          echo "runner=${RUNNER_NAME} slot=${{ matrix.slot }}"
+          echo -n "egress_ip="
+          curl -4 -fsS --max-time 10 https://api.ipify.org || echo "unknown"
+          echo
+          if timeout 8 bash -c '</dev/tcp/mc.craftmc.pl/25565' 2>/dev/null; then
+            echo "mc.craftmc.pl:25565 tcp=ok"
+          else
+            echo "mc.craftmc.pl:25565 tcp=fail"
+          fi
+
+      - name: Run tailnet SOCKS5 relay
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+          TS_HOSTNAME: ${{ vars.GH_PREFIX || 'gh' }}-egress-${{ matrix.slot }}
+          GH_EGRESS_ALLOW: mc.craftmc.pl:25565
+          GH_EGRESS_MAX_RUNTIME: 5h45m
+        run: |
+          if [ -z "$TS_AUTHKEY" ]; then
+            echo "missing repository secret TS_AUTHKEY" >&2
+            exit 1
+          fi
+          ./gh-egress relay
