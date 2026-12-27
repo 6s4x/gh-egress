@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -155,7 +154,9 @@ func reportEgress() {
 }
 
 func reportTarget() {
-	conn, err := net.DialTimeout("tcp4", "mc.craftmc.pl:25565", 6*time.Second)
+	dialCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	conn, err := dialAnyIPv4(dialCtx, "mc.craftmc.pl", 25565, 8*time.Second)
 	if err != nil {
 		log.Printf("target mc.craftmc.pl:25565 tcp failed: %v", err)
 		return

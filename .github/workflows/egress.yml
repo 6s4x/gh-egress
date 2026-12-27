@@ -65,11 +65,15 @@ jobs:
           echo -n "egress_ip="
           curl -4 -fsS --max-time 10 https://api.ipify.org || echo "unknown"
           echo
-          if timeout 8 bash -c '</dev/tcp/mc.craftmc.pl/25565' 2>/dev/null; then
-            echo "mc.craftmc.pl:25565 tcp=ok"
-          else
-            echo "mc.craftmc.pl:25565 tcp=fail"
-          fi
+          mapfile -t ips < <(getent ahostsv4 mc.craftmc.pl | awk '{print $1}' | sort -u)
+          echo "mc A records: ${#ips[@]}"
+          ok=0
+          for ip in "${ips[@]}"; do
+            if timeout 4 bash -c "</dev/tcp/$ip/25565" 2>/dev/null; then
+              ok=$((ok + 1))
+            fi
+          done
+          echo "mc.craftmc.pl:25565 reachable=$ok/${#ips[@]}"
 
       - name: Run tailnet SOCKS5 relay
         env:

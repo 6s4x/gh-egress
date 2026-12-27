@@ -265,8 +265,7 @@ func (s *socksServer) handle(ctx context.Context, conn net.Conn) error {
 
 	dialCtx, cancel := context.WithTimeout(ctx, s.dialTimeout)
 	defer cancel()
-	dialer := &net.Dialer{Timeout: s.dialTimeout}
-	upstream, err := dialer.DialContext(dialCtx, "tcp4", net.JoinHostPort(host, strconv.Itoa(int(port))))
+	upstream, err := dialAnyIPv4(dialCtx, host, int(port), s.dialTimeout)
 	if err != nil {
 		_ = writeSocksReply(conn, 0x05) // connection refused
 		return fmt.Errorf("dial %s:%d: %w", host, port, err)
@@ -279,6 +278,83 @@ func (s *socksServer) handle(ctx context.Context, conn net.Conn) error {
 	_ = conn.SetDeadline(time.Time{})
 	relay(conn, upstream)
 	return nil
+}
+
+// dialAnyIPv4 resolves host and races every IPv4 A record, returning the first
+// TCP connection that opens. Infinity-filter publishes 19 A records and drops
+// some of them inconsistently per region, so a single-address dial stalls.
+func dialAnyIPv4(ctx context.Context, host string, port int, timeout time.Duration) (net.Conn, error) {
+	portStr := strconv.Itoa(port)
+	target := func(ip string) string { return net.JoinHostPort(ip, portStr) }
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.To4() == nil {
+			return nil, errors.New("ipv6 target not supported")
+		}
+		d := net.Dialer{Timeout: timeout}
+		return d.DialContext(ctx, "tcp4", target(ip.String()))
+	}
+
+	lookupCtx, cancelLookup := context.WithTimeout(ctx, timeout)
+	defer cancelLookup()
+	addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	if err != nil {
+		return nil, fmt.Errorf("resolve %s: %w", host, err)
+	}
+	seen := make(map[string]struct{}, len(addrs))
+	ips := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		if a.IP.To4() == nil {
+			continue
+		}
+		s := a.IP.String()
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		ips = append(ips, s)
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("resolve %s: no IPv4 addresses", host)
+	}
+	if len(ips) == 1 {
+		d := net.Dialer{Timeout: timeout}
+		return d.DialContext(ctx, "tcp4", target(ips[0]))
+	}
+
+	dialCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	results := make(chan result, len(ips))
+	for _, ip := range ips {
+		go func(ip string) {
+			d := net.Dialer{Timeout: timeout}
+			c, err := d.DialContext(dialCtx, "tcp4", target(ip))
+			if err == nil && dialCtx.Err() != nil {
+				_ = c.Close()
+				err = dialCtx.Err()
+				c = nil
+			}
+			results <- result{conn: c, err: err}
+		}(ip)
+	}
+	var firstErr error
+	for i := 0; i < len(ips); i++ {
+		r := <-results
+		if r.err == nil {
+			cancel()
+			return r.conn, nil
+		}
+		if firstErr == nil {
+			firstErr = r.err
+		}
+	}
+	if firstErr == nil {
+		firstErr = errors.New("all addresses failed")
+	}
+	return nil, firstErr
 }
 
 func writeSocksReply(conn net.Conn, code byte) error {
